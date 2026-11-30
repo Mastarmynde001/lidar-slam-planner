@@ -1,0 +1,94 @@
+name: C++20 & Python CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Ubuntu (${{ matrix.compiler }} | Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+        compiler:
+          - name: gcc
+            cc: gcc
+            cxx: g++
+          - name: clang
+            cc: clang
+            cxx: clang++
+        exclude:
+          # Test Clang on Python 3.12 to keep CI fast while covering both compilers
+          - compiler:
+              name: clang
+              cc: clang
+              cxx: clang++
+            python-version: "3.10"
+          - compiler:
+              name: clang
+              cc: clang
+              cxx: clang++
+            python-version: "3.11"
+
+    env:
+      CC: ${{ matrix.compiler.cc }}
+      CXX: ${{ matrix.compiler.cxx }}
+      CXXFLAGS: "-Wall -Wextra -Wpedantic -Werror"
+      MPLBACKEND: "Agg"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            clang \
+            cmake \
+            ninja-build
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Build C++20 extension with strict warnings (-Werror)
+        run: |
+          uv venv
+          source .venv/bin/activate
+          uv pip install --no-build-isolation \
+            -C cmake.define.CMAKE_CXX_FLAGS="-Wall -Wextra -Wpedantic -Werror" \
+            -e ".[dev]"
+
+      - name: Run pytest verification suite
+        run: |
+          source .venv/bin/activate
+          pytest -v --tb=short
+
+      - name: Smoke-test headless benchmark pipeline
+        run: |
+          source .venv/bin/activate
+          python -m lidar_slam.run_benchmark \
+            --steps 50 \
+            --seed 42 \
+            --inject-obstacle-step 25 \
+            --out-dir /tmp/ci_telemetry
+          test -f /tmp/ci_telemetry/run_seed42.csv
+          test -f /tmp/ci_telemetry/summary_seed42.json
