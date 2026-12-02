@@ -23,7 +23,7 @@ struct GridConfig {
     float origin_x{-(static_cast<float>(width) * resolution) / 2.0F};
     float origin_y{-(static_cast<float>(height) * resolution) / 2.0F};
     float log_odds_occ{0.85F};
-    float log_odds_free{-0.40F};
+    float log_odds_free{-0.45F};
     float log_odds_min{-5.0F};
     float log_odds_max{5.0F};
 };

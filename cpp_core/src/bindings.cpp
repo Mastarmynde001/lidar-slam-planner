@@ -131,7 +131,7 @@ PYBIND11_MODULE(_slam_core, m) {
              py::arg("origin_x") = std::nullopt,
              py::arg("origin_y") = std::nullopt,
              py::arg("log_odds_occ") = 0.85F,
-             py::arg("log_odds_free") = -0.40F,
+             py::arg("log_odds_free") = -0.45F,
              py::arg("log_odds_min") = -5.0F,
              py::arg("log_odds_max") = 5.0F)
         .def_readwrite("width", &slam_core::GridConfig::width)
@@ -365,7 +365,7 @@ PYBIND11_MODULE(_slam_core, m) {
         .def("sync_from_occupancy_grid",
              &slam_core::DStarLite::sync_from_occupancy_grid,
              py::arg("grid"),
-             py::arg("occ_threshold") = 0.65F)
+             py::arg("occ_threshold") = 0.80F)
         .def("update_start",
              &slam_core::DStarLite::update_start,
              py::arg("new_start"))

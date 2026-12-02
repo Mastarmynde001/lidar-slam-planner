@@ -61,7 +61,7 @@ public:
 
     /// Synchronize obstacle map from an OccupancyGrid; returns number of modified cells.
     std::size_t sync_from_occupancy_grid(const OccupancyGrid& grid,
-                                         float occ_threshold = 0.65F);
+                                         float occ_threshold = 0.80F);
 
     /// Move the robot's start cell and accumulate the heuristic key modifier k_m_.
     void update_start(GridCoord new_start);

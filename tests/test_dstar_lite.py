@@ -240,13 +240,12 @@ class TestEndToEndSLAMNavigation:
         dt = 0.2
 
         for _ in range(20):
-            ranges, angles = world.scan(world.true_pose, num_beams=360, max_range=max_range, noise_std=0.01)
+            ranges, angles = world.scan(world.true_pose, num_beams=720, max_range=max_range, noise_std=0.01)
             cloud = ICPTracker.polar_to_cartesian(ranges.tolist(), angles.tolist(), max_range)
             if prev_cloud is not None:
-                # ICP maps the current scan into the previous scan frame;
-                # invert that transform to advance the robot pose.
+                # ICP maps the current scan into the previous scan frame.
                 res = icp.align(cloud, prev_cloud, odom_delta)
-                icp_delta = res.transform.inverse()
+                icp_delta = res.transform
                 agrees = (
                     math.hypot(icp_delta.x - odom_delta.x, icp_delta.y - odom_delta.y) < 0.08
                     and abs(math.atan2(
@@ -266,7 +265,7 @@ class TestEndToEndSLAMNavigation:
                 angles.tolist(),
                 max_range,
             )
-            planner.sync_from_occupancy_grid(grid, occ_threshold=0.65)
+            planner.sync_from_occupancy_grid(grid, occ_threshold=0.80)
             cur_cell = grid.world_to_grid(estimated_pose.x, estimated_pose.y)
             assert cur_cell is not None
             planner.update_start(cur_cell)
@@ -291,3 +290,57 @@ class TestEndToEndSLAMNavigation:
         estimated_pose = estimated_pose.compose(odom_delta)
         drift = math.hypot(world.true_pose.x - estimated_pose.x, world.true_pose.y - estimated_pose.y)
         assert drift < 0.10
+
+    def test_sim_world_spawn_clearance_and_no_ray_tunneling(self) -> None:
+        import numpy as np
+
+        world = SimWorld(start_pose=Pose2D(-4.5, -4.5, 0.0), seed=42)
+        for box in world.obstacles:
+            # No interior or outer obstacle may overlap [-5.5, -3.0] x [-5.5, -3.0]
+            overlaps_spawn = (
+                box.x_max > -5.5 and box.x_min < -3.0 and box.y_max > -5.5 and box.y_min < -3.0
+            )
+            assert not overlaps_spawn
+
+        # Rays fired from (-4.5, -4.5) must stop at partition x = -2.5 without tunneling
+        ranges, angles = world.scan(Pose2D(-4.5, -4.5, 0.0), num_beams=720, max_range=8.0, noise_std=0.0)
+        assert np.all(np.isfinite(ranges))
+        # Beam at angle 0.0 points along +x directly into partition x in [-2.5, -2.2], y in [-5.75, 1.5]
+        assert ranges[0] == pytest.approx(2.0, abs=1e-4)
+
+        # Ray exactly aligned with box edge must not produce NaN
+        edge_ranges, _ = world.scan(Pose2D(-2.5, 2.5, 0.0), num_beams=720, max_range=8.0, noise_std=0.0)
+        assert np.all(np.isfinite(edge_ranges))
+
+    def test_single_hit_noise_rejected_until_consistent_hits(self) -> None:
+        cfg = GridConfig(width=40, height=40, resolution=0.05)
+        grid = OccupancyGrid(cfg)
+        planner = DStarLite(
+            cfg.width,
+            cfg.height,
+            InflationConfig(resolution=cfg.resolution, robot_radius=0.25, inflation_radius=0.55),
+        )
+        start = grid.world_to_grid(-0.5, 0.0)
+        goal = grid.world_to_grid(0.5, 0.0)
+        assert start is not None and goal is not None
+        planner.initialize(start, goal)
+
+        # Single noisy ray hit gives p = 0.70 < 0.80 -> must NOT trigger C-Space inflation
+        grid.update_ray(-0.5, 0.0, 0.0, 0.0, True)
+        hit_cell = grid.world_to_grid(0.0, 0.0)
+        assert hit_cell is not None
+        assert grid.get_probability(hit_cell.gx, hit_cell.gy) == pytest.approx(1.0 / (1.0 + math.exp(-0.85)), abs=1e-4)
+        assert planner.sync_from_occupancy_grid(grid, occ_threshold=0.80) == 0
+        assert not planner.is_blocked(hit_cell.gx, hit_cell.gy)
+
+        # Second consistent hit gives l = 1.70 -> p = 0.845 >= 0.80 -> locks in obstacle + inflation
+        grid.update_ray(-0.5, 0.0, 0.0, 0.0, True)
+        assert planner.sync_from_occupancy_grid(grid, occ_threshold=0.80) == 1
+        assert planner.is_blocked(hit_cell.gx, hit_cell.gy)
+
+    def test_demo_navigates_around_maze_to_goal(self) -> None:
+        from lidar_slam.demo import run_demo
+
+        metrics = run_demo(headless_steps=900, seed=42)
+        assert metrics["goal_reached"] == 1.0
+        assert metrics["final_drift_m"] < 0.15

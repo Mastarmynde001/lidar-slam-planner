@@ -31,14 +31,6 @@ def _pose_error(a: Pose2D, b: Pose2D) -> tuple[float, float]:
     return math.hypot(a.x - b.x, a.y - b.y), abs(_wrap(a.theta - b.theta))
 
 
-def _inside_obstacle(world: SimWorld) -> bool:
-    pose = world.true_pose
-    return any(
-        box.x_min <= pose.x <= box.x_max and box.y_min <= pose.y <= box.y_max
-        for box in world.obstacles
-    )
-
-
 def _path_length(path, grid: OccupancyGrid) -> float:
     length = 0.0
     for a, b in zip(path, path[1:]):
@@ -78,7 +70,13 @@ def run_benchmark(
     start_pose = Pose2D(-4.5, -4.5, 0.0)
     goal_world = (4.5, 4.5)
     world = SimWorld(start_pose=start_pose, seed=seed)
-    grid_config = GridConfig(width=240, height=240, resolution=0.05)
+    grid_config = GridConfig(
+        width=240,
+        height=240,
+        resolution=0.05,
+        log_odds_occ=0.85,
+        log_odds_free=-0.45,
+    )
     grid = OccupancyGrid(grid_config)
     icp = ICPTracker(
         ICPConfig(
@@ -96,7 +94,14 @@ def run_benchmark(
         inflation_radius=max(robot_radius, inflation_radius),
     )
     planner = DStarLite(grid_config.width, grid_config.height, inflation)
-    dwa = DWAPlanner(DWAConfig(control_dt=dt))
+    dwa = DWAPlanner(
+        DWAConfig(
+            control_dt=dt,
+            weight_heading=1.5,
+            weight_clearance=0.35,
+            weight_velocity=1.0,
+        )
+    )
     start_cell = grid.world_to_grid(start_pose.x, start_pose.y)
     goal_cell = grid.world_to_grid(*goal_world)
     assert start_cell is not None and goal_cell is not None
@@ -108,46 +113,79 @@ def run_benchmark(
     odom_delta = Pose2D()
     current_v = 0.0
     current_omega = 0.0
-    previous_cloud = None
-    last_path = []
-    obstacle_injected = False
+    max_range = 8.0
+    num_beams = 720
+    occ_threshold = 0.80
+
+    # 3 stationary warmup scans at t = 0 to map initial surroundings cleanly.
+    kf_cloud: list[Point2D] | None = None
+    for _ in range(3):
+        ranges, angles = world.scan(
+            world.true_pose, num_beams=num_beams, max_range=max_range, noise_std=0.01
+        )
+        grid.update_scan(
+            estimate.x,
+            estimate.y,
+            estimate.theta,
+            ranges.tolist(),
+            angles.tolist(),
+            max_range,
+        )
+        kf_cloud = ICPTracker.polar_to_cartesian(ranges.tolist(), angles.tolist(), max_range)
+    assert kf_cloud is not None
+    kf_pose = Pose2D(estimate.x, estimate.y, estimate.theta)
+
+    planner.sync_from_occupancy_grid(grid, occ_threshold=occ_threshold)
+    planner.update_start(start_cell)
+    planner.compute_shortest_path()
+    last_path = planner.extract_path()
+    if not last_path:
+        raise RuntimeError(
+            "Startup check failed: DStarLite.extract_path() returned empty path on tick 0."
+        )
+
     goal_reached = False
     collision_occurred = False
-    max_range = 8.0
 
     for step in range(steps):
         tick_started = time.perf_counter()
         injected_this_tick = False
         if step == inject_obstacle_step:
             _inject_ahead(world, estimate, last_path, grid)
-            obstacle_injected = True
             injected_this_tick = True
 
-        ranges, angles = world.scan(world.true_pose, num_beams=360, max_range=max_range, noise_std=0.01)
+        ranges, angles = world.scan(
+            world.true_pose, num_beams=num_beams, max_range=max_range, noise_std=0.01
+        )
         cloud = ICPTracker.polar_to_cartesian(ranges.tolist(), angles.tolist(), max_range)
         icp_converged = False
         icp_iterations = 0
         icp_mse = 0.0
         icp_inliers = 0
         icp_latency_ms = 0.0
-        if previous_cloud is not None:
+        if step > 0:
+            guess_pose = estimate.compose(odom_delta)
+            guess_from_kf = kf_pose.inverse().compose(guess_pose)
             stage_started = time.perf_counter()
-            result = icp.align(cloud, previous_cloud, odom_delta)
+            result = icp.align(cloud, kf_cloud, guess_from_kf)
             icp_latency_ms = (time.perf_counter() - stage_started) * 1000.0
             icp_converged = result.converged
             icp_iterations = result.iterations
             icp_mse = result.mean_squared_error if math.isfinite(result.mean_squared_error) else 0.0
             icp_inliers = result.inlier_count
-            icp_delta = result.transform.inverse()
+
             agrees = (
-                math.hypot(icp_delta.x - odom_delta.x, icp_delta.y - odom_delta.y) < 0.01
-                and abs(_wrap(icp_delta.theta - odom_delta.theta)) < 0.02
+                math.hypot(result.transform.x - guess_from_kf.x, result.transform.y - guess_from_kf.y)
+                < 0.15
+                and abs(_wrap(result.transform.theta - guess_from_kf.theta)) < 0.15
             )
-            estimate = estimate.compose(
-                icp_delta if result.converged and agrees else odom_delta
-            )
+            estimate = kf_pose.compose(result.transform) if result.converged and agrees else guess_pose
             odom_pose = odom_pose.compose(odom_delta)
-        previous_cloud = cloud
+
+            rel_from_kf = kf_pose.inverse().compose(estimate)
+            if math.hypot(rel_from_kf.x, rel_from_kf.y) >= 0.25 or abs(rel_from_kf.theta) >= 0.20:
+                kf_cloud = cloud
+                kf_pose = Pose2D(estimate.x, estimate.y, estimate.theta)
 
         stage_started = time.perf_counter()
         grid.update_scan(
@@ -161,7 +199,7 @@ def run_benchmark(
         grid_update_latency_ms = (time.perf_counter() - stage_started) * 1000.0
 
         stage_started = time.perf_counter()
-        modified_cells = planner.sync_from_occupancy_grid(grid, occ_threshold=0.65)
+        modified_cells = planner.sync_from_occupancy_grid(grid, occ_threshold=occ_threshold)
         current_cell = grid.world_to_grid(estimate.x, estimate.y)
         if current_cell is not None:
             planner.update_start(current_cell)
@@ -172,7 +210,7 @@ def run_benchmark(
         carrot_x, carrot_y = goal_world
         for cell in last_path:
             wx, wy = grid.grid_to_world(cell.gx, cell.gy)
-            if math.hypot(wx - estimate.x, wy - estimate.y) >= 1.0:
+            if math.hypot(wx - estimate.x, wy - estimate.y) >= 0.80:
                 carrot_x, carrot_y = wx, wy
                 break
         local_goal = estimate.inverse().transform_point(Point2D(carrot_x, carrot_y))
@@ -219,9 +257,12 @@ def run_benchmark(
             )
         )
 
-        collision_occurred = collision_occurred or _inside_obstacle(world)
-        goal_reached = math.hypot(goal_world[0] - world.true_pose.x,
-                                  goal_world[1] - world.true_pose.y) < 0.25
+        collision_occurred = collision_occurred or world.is_in_obstacle(
+            world.true_pose.x, world.true_pose.y
+        )
+        goal_reached = (
+            math.hypot(goal_world[0] - world.true_pose.x, goal_world[1] - world.true_pose.y) < 0.25
+        )
         if goal_reached:
             break
         current_v, current_omega = command.v, command.omega

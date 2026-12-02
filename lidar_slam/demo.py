@@ -10,16 +10,16 @@ import numpy as np
 
 from lidar_slam import (
     DStarLite,
+    DWAConfig,
+    DWAPlanner,
     GridConfig,
     GridCoord,
-    InflationConfig,
     ICPConfig,
     ICPTracker,
+    InflationConfig,
     OccupancyGrid,
     Point2D,
     Pose2D,
-    DWAConfig,
-    DWAPlanner,
 )
 from lidar_slam.sim_world import SimWorld
 from lidar_slam.telemetry import TelemetryLogger, TelemetryRecord
@@ -29,30 +29,19 @@ def _wrap_angle(angle: float) -> float:
     return math.atan2(math.sin(angle), math.cos(angle))
 
 
-def _compute_control(
+def _extract_carrot(
     pose: Pose2D,
     path: list[GridCoord],
     grid: OccupancyGrid,
     goal_world: tuple[float, float],
+    lookahead_m: float = 0.80,
 ) -> tuple[float, float]:
-    """Simple proportional waypoint follower."""
-    dist_to_goal = math.hypot(goal_world[0] - pose.x, goal_world[1] - pose.y)
-    if dist_to_goal < 0.25 or not path:
-        return 0.0, 0.0
-
-    # Pick lookahead waypoint ~0.4m ahead along the grid path
-    target_wx, target_wy = goal_world
+    """Select a lookahead carrot along the D* Lite path."""
     for cell in path:
         wx, wy = grid.grid_to_world(cell.gx, cell.gy)
-        if math.hypot(wx - pose.x, wy - pose.y) >= 0.35:
-            target_wx, target_wy = wx, wy
-            break
-
-    heading = math.atan2(target_wy - pose.y, target_wx - pose.x)
-    err_theta = _wrap_angle(heading - pose.theta)
-    omega = float(np.clip(2.2 * err_theta, -1.5, 1.5))
-    v = 0.6 * max(0.1, math.cos(err_theta)) if abs(err_theta) < 1.2 else 0.05
-    return v, omega
+        if math.hypot(wx - pose.x, wy - pose.y) >= lookahead_m:
+            return wx, wy
+    return goal_world
 
 
 def run_demo(
@@ -65,7 +54,13 @@ def run_demo(
     goal_world = (4.5, 4.5)
     world = SimWorld(start_pose=start_pose, seed=seed)
 
-    grid_cfg = GridConfig(width=240, height=240, resolution=0.05)
+    grid_cfg = GridConfig(
+        width=240,
+        height=240,
+        resolution=0.05,
+        log_odds_occ=0.85,
+        log_odds_free=-0.45,
+    )
     grid = OccupancyGrid(grid_cfg)
     icp = ICPTracker(
         ICPConfig(
@@ -82,7 +77,16 @@ def run_demo(
         inflation_radius=0.55,
     )
     planner = DStarLite(grid_cfg.width, grid_cfg.height, inflation)
-    dwa = DWAPlanner(DWAConfig(control_dt=0.05, sim_horizon=1.5, sim_dt=0.1))
+    dwa = DWAPlanner(
+        DWAConfig(
+            control_dt=0.05,
+            sim_horizon=1.5,
+            sim_dt=0.1,
+            weight_heading=1.5,
+            weight_clearance=0.35,
+            weight_velocity=1.0,
+        )
+    )
 
     start_cell = grid.world_to_grid(start_pose.x, start_pose.y)
     goal_cell = grid.world_to_grid(goal_world[0], goal_world[1])
@@ -90,14 +94,43 @@ def run_demo(
     planner.initialize(start_cell, goal_cell)
 
     estimated_pose = Pose2D(start_pose.x, start_pose.y, start_pose.theta)
-    prev_cloud = None
-    odom_delta = Pose2D()
     max_range = 8.0
+    num_beams = 720
+    occ_threshold = 0.80
     dt = 0.05
     current_v = 0.0
     current_omega = 0.0
     odom_pose = Pose2D(start_pose.x, start_pose.y, start_pose.theta)
 
+    # Fire 3 stationary warmup scans at t = 0 so surrounding walls are cleanly mapped
+    # (p >= 0.80) and D* Lite produces a valid global path before moving.
+    kf_cloud: list[Point2D] | None = None
+    for _ in range(3):
+        ranges, angles = world.scan(
+            world.true_pose, num_beams=num_beams, max_range=max_range, noise_std=0.01
+        )
+        grid.update_scan(
+            estimated_pose.x,
+            estimated_pose.y,
+            estimated_pose.theta,
+            ranges.tolist(),
+            angles.tolist(),
+            max_range,
+        )
+        kf_cloud = ICPTracker.polar_to_cartesian(ranges.tolist(), angles.tolist(), max_range)
+    assert kf_cloud is not None
+    kf_pose = Pose2D(estimated_pose.x, estimated_pose.y, estimated_pose.theta)
+
+    planner.sync_from_occupancy_grid(grid, occ_threshold=occ_threshold)
+    planner.update_start(start_cell)
+    planner.compute_shortest_path()
+    last_path = planner.extract_path()
+    if not last_path:
+        raise RuntimeError(
+            "Startup check failed: DStarLite.extract_path() returned empty path on tick 0."
+        )
+
+    odom_delta = Pose2D()
     true_traj: list[tuple[float, float]] = [(start_pose.x, start_pose.y)]
     slam_traj: list[tuple[float, float]] = [(estimated_pose.x, estimated_pose.y)]
     telemetry = TelemetryLogger() if log_csv is not None else None
@@ -153,11 +186,12 @@ def run_demo(
 
         fig.canvas.mpl_connect("button_press_event", on_click)
 
-    steps = headless_steps if headless_steps > 0 else 400
-    last_path: list[GridCoord] = []
+    steps = headless_steps if headless_steps > 0 else 1200
     for step in range(steps):
         tick_started = time.perf_counter()
-        ranges, angles = world.scan(world.true_pose, num_beams=360, max_range=max_range, noise_std=0.01)
+        ranges, angles = world.scan(
+            world.true_pose, num_beams=num_beams, max_range=max_range, noise_std=0.01
+        )
         current_cloud = ICPTracker.polar_to_cartesian(ranges.tolist(), angles.tolist(), max_range)
 
         icp_converged = False
@@ -165,28 +199,33 @@ def run_demo(
         icp_mse = 0.0
         icp_inliers = 0
         icp_latency_ms = 0.0
-        if prev_cloud is not None:
-            # ICP maps current scan points into the previous scan frame. The
-            # robot pose delta uses the opposite direction.
+        if step > 0:
+            guess_pose = estimated_pose.compose(odom_delta)
+            guess_from_kf = kf_pose.inverse().compose(guess_pose)
+
             stage_started = time.perf_counter()
-            res = icp.align(current_cloud, prev_cloud, odom_delta)
+            res = icp.align(current_cloud, kf_cloud, guess_from_kf)
             icp_latency_ms = (time.perf_counter() - stage_started) * 1000.0
             icp_converged = res.converged
             icp_iterations = res.iterations
             icp_mse = res.mean_squared_error if math.isfinite(res.mean_squared_error) else 0.0
             icp_inliers = res.inlier_count
-            icp_delta = res.transform.inverse()
-            # Reject scan matches that disagree sharply with wheel odometry;
-            # repetitive axis-aligned walls can otherwise produce a false ICP minimum.
+
+            # ICP maps current scan into the keyframe scan frame: T_{kf <- curr}.
             agrees = (
-                math.hypot(icp_delta.x - odom_delta.x, icp_delta.y - odom_delta.y) < 0.08
-                and abs(_wrap_angle(icp_delta.theta - odom_delta.theta)) < 0.15
+                math.hypot(res.transform.x - guess_from_kf.x, res.transform.y - guess_from_kf.y)
+                < 0.15
+                and abs(_wrap_angle(res.transform.theta - guess_from_kf.theta)) < 0.15
             )
-            step_transform = icp_delta if res.converged and agrees else odom_delta
-            estimated_pose = estimated_pose.compose(step_transform)
+            estimated_pose = (
+                kf_pose.compose(res.transform) if res.converged and agrees else guess_pose
+            )
             odom_pose = odom_pose.compose(odom_delta)
 
-        prev_cloud = current_cloud
+            rel_from_kf = kf_pose.inverse().compose(estimated_pose)
+            if math.hypot(rel_from_kf.x, rel_from_kf.y) >= 0.25 or abs(rel_from_kf.theta) >= 0.20:
+                kf_cloud = current_cloud
+                kf_pose = Pose2D(estimated_pose.x, estimated_pose.y, estimated_pose.theta)
 
         stage_started = time.perf_counter()
         grid.update_scan(
@@ -200,7 +239,7 @@ def run_demo(
         grid_update_latency_ms = (time.perf_counter() - stage_started) * 1000.0
 
         stage_started = time.perf_counter()
-        modified_cells = planner.sync_from_occupancy_grid(grid, occ_threshold=0.65)
+        modified_cells = planner.sync_from_occupancy_grid(grid, occ_threshold=occ_threshold)
         cur_cell = grid.world_to_grid(estimated_pose.x, estimated_pose.y)
         if cur_cell is not None:
             planner.update_start(cur_cell)
@@ -208,12 +247,7 @@ def run_demo(
         last_path = planner.extract_path()
         dstar_replan_latency_ms = (time.perf_counter() - stage_started) * 1000.0
 
-        carrot_x, carrot_y = goal_world
-        for cell in last_path:
-            wx, wy = grid.grid_to_world(cell.gx, cell.gy)
-            if math.hypot(wx - estimated_pose.x, wy - estimated_pose.y) >= 1.0:
-                carrot_x, carrot_y = wx, wy
-                break
+        carrot_x, carrot_y = _extract_carrot(estimated_pose, last_path, grid, goal_world)
         local_goal = estimated_pose.inverse().transform_point(Point2D(carrot_x, carrot_y))
         stage_started = time.perf_counter()
         command = dwa.compute_velocity(
@@ -244,11 +278,17 @@ def run_demo(
                     odom_x=odom_pose.x,
                     odom_y=odom_pose.y,
                     odom_theta=odom_pose.theta,
-                    ate_pos_m=math.hypot(estimated_pose.x - world.true_pose.x,
-                                        estimated_pose.y - world.true_pose.y),
-                    ate_heading_rad=abs(_wrap_angle(estimated_pose.theta - world.true_pose.theta)),
-                    odom_drift_m=math.hypot(odom_pose.x - world.true_pose.x,
-                                           odom_pose.y - world.true_pose.y),
+                    ate_pos_m=math.hypot(
+                        estimated_pose.x - world.true_pose.x,
+                        estimated_pose.y - world.true_pose.y,
+                    ),
+                    ate_heading_rad=abs(
+                        _wrap_angle(estimated_pose.theta - world.true_pose.theta)
+                    ),
+                    odom_drift_m=math.hypot(
+                        odom_pose.x - world.true_pose.x,
+                        odom_pose.y - world.true_pose.y,
+                    ),
                     icp_converged=icp_converged,
                     icp_iterations=icp_iterations,
                     icp_mse=icp_mse,
@@ -275,9 +315,7 @@ def run_demo(
             import matplotlib.pyplot as plt
 
             img_artist.set_data(grid.probability_grid())
-            cost_artist.set_data(
-                np.ma.masked_equal(planner.inflated_cost_grid(), 0.0)
-            )
+            cost_artist.set_data(np.ma.masked_equal(planner.inflated_cost_grid(), 0.0))
             tx, ty = zip(*true_traj)
             sx, sy = zip(*slam_traj)
             true_line.set_data(tx, ty)
@@ -298,7 +336,6 @@ def run_demo(
         current_v, current_omega = command.v, command.omega
         _, odom_delta = world.step_robot(current_v, current_omega, dt, odom_noise_std=0.005)
 
-    # Account for the final wheel increment, which follows the last scan.
     if steps > 0 and not (
         math.hypot(goal_world[0] - world.true_pose.x, goal_world[1] - world.true_pose.y) < 0.25
     ):
@@ -310,13 +347,10 @@ def run_demo(
         plt.ioff()
         plt.show()
 
-    collision = any(
-        box.x_min <= world.true_pose.x <= box.x_max
-        and box.y_min <= world.true_pose.y <= box.y_max
-        for box in world.obstacles
+    collision = world.is_in_obstacle(world.true_pose.x, world.true_pose.y)
+    goal_reached = (
+        math.hypot(goal_world[0] - world.true_pose.x, goal_world[1] - world.true_pose.y) < 0.25
     )
-    goal_reached = math.hypot(goal_world[0] - world.true_pose.x,
-                              goal_world[1] - world.true_pose.y) < 0.25
     if telemetry is not None:
         telemetry.set_episode_status(goal_reached=goal_reached, collision_occurred=collision)
         telemetry.export_csv(log_csv)
@@ -328,6 +362,7 @@ def run_demo(
     return {
         "final_drift_m": drift,
         "path_length": float(len(last_path)),
+        "goal_reached": float(goal_reached),
     }
 
 
@@ -345,7 +380,8 @@ def main() -> None:
     metrics = run_demo(headless_steps=args.headless_steps, log_csv=args.log_csv, seed=args.seed)
     print(
         f"Demo finished: final_drift_m={metrics['final_drift_m']:.4f}, "
-        f"path_length={int(metrics['path_length'])}"
+        f"path_length={int(metrics['path_length'])}, "
+        f"goal_reached={bool(metrics['goal_reached'])}"
     )
 
 

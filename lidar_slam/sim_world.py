@@ -33,11 +33,23 @@ class SimWorld:
             AABB(-6.0, 5.75, 6.0, 6.0),
             AABB(-6.0, -6.0, -5.75, 6.0),
             AABB(5.75, -6.0, 6.0, 6.0),
-            # Interior maze partitions
+            # Interior maze partitions (kept clear of [-5.5, -3.0] x [-5.5, -3.0] spawn zone)
             AABB(-2.5, -5.75, -2.2, 1.5),
             AABB(1.5, -1.5, 1.8, 5.75),
             AABB(-0.5, 1.5, 1.5, 1.8),
         ]
+        if self.is_in_obstacle(self.true_pose.x, self.true_pose.y, margin=0.25):
+            raise ValueError(
+                f"Robot start pose ({self.true_pose.x}, {self.true_pose.y}) is inside or too close to an obstacle."
+            )
+
+    def is_in_obstacle(self, x: float, y: float, margin: float = 0.0) -> bool:
+        """Return True if world point (x, y) lies within `margin` meters of any obstacle."""
+        return any(
+            (box.x_min - margin) <= x <= (box.x_max + margin)
+            and (box.y_min - margin) <= y <= (box.y_max + margin)
+            for box in self.obstacles
+        )
 
     def add_obstacle(self, x_min: float, y_min: float, x_max: float, y_max: float) -> None:
         """Dynamically add a rectangular obstacle to the world."""
@@ -48,38 +60,42 @@ class SimWorld:
     def scan(
         self,
         robot_pose: Pose2D,
-        num_beams: int = 360,
+        num_beams: int = 720,
         max_range: float = 8.0,
         noise_std: float = 0.01,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Fire `num_beams` rays from `robot_pose` and return `(ranges, angles)` as float32."""
+        """Fire `num_beams` rays via exact analytical slab ray-AABB intersection."""
         angles = np.linspace(0.0, 2.0 * math.pi, num_beams, endpoint=False, dtype=np.float64)
         world_angles = robot_pose.theta + angles
         dx = np.cos(world_angles)
         dy = np.sin(world_angles)
 
-        inv_dx = np.where(np.abs(dx) > 1e-9, 1.0 / np.where(np.abs(dx) > 1e-9, dx, 1.0), np.inf)
-        inv_dy = np.where(np.abs(dy) > 1e-9, 1.0 / np.where(np.abs(dy) > 1e-9, dy, 1.0), np.inf)
+        x_parallel = np.abs(dx) <= 1e-12
+        y_parallel = np.abs(dy) <= 1e-12
+        safe_inv_dx = np.where(x_parallel, 0.0, 1.0 / np.where(x_parallel, 1.0, dx))
+        safe_inv_dy = np.where(y_parallel, 0.0, 1.0 / np.where(y_parallel, 1.0, dy))
 
         min_ranges = np.full(num_beams, max_range, dtype=np.float64)
         ox = float(robot_pose.x)
         oy = float(robot_pose.y)
 
         for box in self.obstacles:
-            t1 = (box.x_min - ox) * inv_dx
-            t2 = (box.x_max - ox) * inv_dx
-            tx_min = np.minimum(t1, t2)
-            tx_max = np.maximum(t1, t2)
+            t1 = (box.x_min - ox) * safe_inv_dx
+            t2 = (box.x_max - ox) * safe_inv_dx
+            x_inside = box.x_min <= ox <= box.x_max
+            tx_min = np.where(x_parallel, -np.inf if x_inside else np.inf, np.minimum(t1, t2))
+            tx_max = np.where(x_parallel, np.inf if x_inside else -np.inf, np.maximum(t1, t2))
 
-            t3 = (box.y_min - oy) * inv_dy
-            t4 = (box.y_max - oy) * inv_dy
-            ty_min = np.minimum(t3, t4)
-            ty_max = np.maximum(t3, t4)
+            t3 = (box.y_min - oy) * safe_inv_dy
+            t4 = (box.y_max - oy) * safe_inv_dy
+            y_inside = box.y_min <= oy <= box.y_max
+            ty_min = np.where(y_parallel, -np.inf if y_inside else np.inf, np.minimum(t3, t4))
+            ty_max = np.where(y_parallel, np.inf if y_inside else -np.inf, np.maximum(t3, t4))
 
             t_enter = np.maximum(tx_min, ty_min)
             t_exit = np.minimum(tx_max, ty_max)
 
-            hit_mask = (t_exit >= np.maximum(0.0, t_enter)) & (t_exit >= 0.0)
+            hit_mask = t_exit >= np.maximum(0.0, t_enter)
             t_hit = np.where(t_enter >= 0.0, t_enter, t_exit)
             min_ranges = np.where(hit_mask & (t_hit < min_ranges), t_hit, min_ranges)
 

@@ -78,7 +78,7 @@ bool DWAPlanner::rollout_is_safe(const TrajectorySample& sample,
     const auto center = grid.world_to_grid(sample.x, sample.y);
     if (!center.has_value() || !planner.in_bounds(center->gx, center->gy) ||
         planner.is_blocked(center->gx, center->gy) ||
-        grid.get_probability(center->gx, center->gy) >= 0.65F) {
+        grid.get_probability(center->gx, center->gy) >= 0.80F) {
         clearance = 0.0F;
         return false;
     }
@@ -113,7 +113,7 @@ bool DWAPlanner::rollout_is_safe(const TrajectorySample& sample,
 
         const auto braking_cell = grid.world_to_grid(x, y);
         if (!braking_cell.has_value() || planner.is_blocked(braking_cell->gx, braking_cell->gy) ||
-            grid.get_probability(braking_cell->gx, braking_cell->gy) >= 0.65F) {
+            grid.get_probability(braking_cell->gx, braking_cell->gy) >= 0.80F) {
             return false;
         }
     }
